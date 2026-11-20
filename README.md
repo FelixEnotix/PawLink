@@ -86,10 +86,6 @@ VPS с Ubuntu 22.04 или 24.04, от 1 ядра и 512 МБ памяти, с �
 
 </details>
 
-## Обратная связь
-
-Сообщите об ошибке или предложите улучшение в [Issues](https://github.com/FelixEnotix/PawLink/issues). Для ошибки укажите платформу, версию PawLink и шаги воспроизведения.
-
 ---
 
 <sub>«VPN через звонок» основан на <a href="https://github.com/Ivan4537/WDTT-Plus">WDTT-Plus</a> (GPLv3). Флаги в Windows — Twemoji Country Flags (CC BY 4.0). <a href="LICENSE">Лицензии</a>.</sub>

@@ -86,10 +86,6 @@ A VPS running Ubuntu 22.04 or 24.04, with at least one CPU core, 512 MB of RAM, 
 
 </details>
 
-## Feedback
-
-Report a bug or suggest an improvement in [Issues](https://github.com/FelixEnotix/PawLink/issues). For bugs, include your platform, PawLink version, and steps to reproduce.
-
 ---
 
 <sub>VPN over a call is based on <a href="https://github.com/Ivan4537/WDTT-Plus">WDTT-Plus</a> (GPLv3). Windows flags use Twemoji Country Flags (CC BY 4.0). <a href="LICENSE">Licenses</a>.</sub>

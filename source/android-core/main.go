@@ -166,6 +166,8 @@ func PawProbe(payload *C.char) (result C.int) {
 	return C.int(ping.MeasureSamples(ctx, proxy, wireGuard, samples, fast))
 }
 
+var proxySwitchRevision uint64
+
 //export PawSwitch
 func PawSwitch(payload *C.char) (result *C.char) {
 
@@ -180,13 +182,13 @@ func PawSwitch(payload *C.char) (result *C.char) {
 	if err := json.Unmarshal([]byte(C.GoString(payload)), &mapping); err != nil {
 		return C.CString(err.Error())
 	}
+	closeOld, _ := mapping["_closeOldConnections"].(bool)
 	options := make(map[string]any, len(mapping))
 	for key, value := range mapping {
 		if !strings.HasPrefix(key, "_") {
 			options[key] = value
 		}
 	}
-	options["name"] = "PawLink"
 	proxies := tunnel.Proxies()
 	old, ok := proxies["PawLink"]
 	if !ok {
@@ -196,9 +198,23 @@ func PawSwitch(payload *C.char) (result *C.char) {
 	case MC.Selector, MC.Fallback, MC.URLTest, MC.LoadBalance, MC.Relay:
 		return C.CString("the server in use is a group")
 	}
+	proxySwitchRevision++
+	options["name"] = fmt.Sprintf("PawLink-%d", proxySwitchRevision)
 	parsed, err := adapter.ParseProxy(options)
 	if err != nil {
 		return C.CString(err.Error())
+	}
+	var retired []statistic.Tracker
+	if closeOld {
+		statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
+			for _, name := range c.Chains() {
+				if name == old.Name() {
+					retired = append(retired, c)
+					break
+				}
+			}
+			return true
+		})
 	}
 	updated := make(map[string]MC.Proxy, len(proxies))
 	for name, proxy := range proxies {
@@ -206,16 +222,13 @@ func PawSwitch(payload *C.char) (result *C.char) {
 	}
 	updated["PawLink"] = parsed
 	tunnel.UpdateProxies(updated, tunnel.Providers())
-	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
-		for _, name := range c.Chains() {
-			if name == "PawLink" {
-				_ = c.Close()
-				break
-			}
+
+	if closeOld {
+		for _, connection := range retired {
+			_ = connection.Close()
 		}
-		return true
-	})
-	go func() { _ = old.Close() }()
+		go func() { _ = old.Close() }()
+	}
 	return C.CString("")
 }
 
@@ -262,12 +275,17 @@ var proxyRx struct {
 func proxyReceived() int64 {
 	proxyRx.Lock()
 	defer proxyRx.Unlock()
+	proxy := tunnel.Proxies()["PawLink"]
+	if proxy == nil {
+		return proxyRx.total
+	}
+	activeName := proxy.Name()
 	seen := make(map[string]int64, len(proxyRx.last))
 	statistic.DefaultManager.Range(func(c statistic.Tracker) bool {
 		info := c.Info()
 		via := false
 		for _, name := range info.Chain {
-			if name == "PawLink" {
+			if name == activeName {
 				via = true
 				break
 			}

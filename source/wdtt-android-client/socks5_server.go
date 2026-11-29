@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"golang.zx2c4.com/wireguard/tun/netstack"
@@ -124,77 +123,6 @@ func validateProxyListenAddress(value, allowedCIDR string, authEnabled bool) (st
 	return net.JoinHostPort(address.String(), fmt.Sprint(port)), policy, nil
 }
 
-func runSocks5Server(
-	ctx context.Context,
-	listenAddress string,
-	tunnelNetwork *netstack.Net,
-	authEnabled bool,
-	username string,
-	password string,
-	udpEnabled bool,
-	allowedCIDR string,
-	onReady func(string),
-) error {
-	serverCtx, cancelServer := context.WithCancel(ctx)
-	defer cancelServer()
-	validatedAddress, access, err := validateProxyListenAddress(listenAddress, allowedCIDR, authEnabled)
-	if err != nil {
-		return err
-	}
-	if authEnabled && (username == "" || password == "" || len(username) > 255 || len(password) > 255) {
-		return fmt.Errorf("для SOCKS5-аутентификации нужны логин и пароль длиной до 255 байт")
-	}
-	listener, err := net.Listen("tcp4", validatedAddress)
-	if err != nil {
-		return fmt.Errorf("SOCKS5 не смог занять %s: %w", validatedAddress, err)
-	}
-	defer listener.Close()
-
-	server := &socks5Server{
-		dialer:      netstackSocksDialer{network: tunnelNetwork},
-		access:      access,
-		authEnabled: authEnabled,
-		username:    username,
-		password:    password,
-		udpEnabled:  udpEnabled,
-	}
-	go func() {
-		<-serverCtx.Done()
-		_ = listener.Close()
-	}()
-	if onReady != nil {
-		onReady(listener.Addr().String())
-	}
-
-	var clients sync.WaitGroup
-	clientSlots := make(chan struct{}, 64)
-	defer clients.Wait()
-	for {
-		client, err := listener.Accept()
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			return fmt.Errorf("приём SOCKS5-клиента: %w", err)
-		}
-		select {
-		case clientSlots <- struct{}{}:
-		default:
-			_ = client.Close()
-			continue
-		}
-		clients.Add(1)
-		go func() {
-			defer clients.Done()
-			defer func() { <-clientSlots }()
-			defer client.Close()
-			stopClosingClient := context.AfterFunc(serverCtx, func() { _ = client.Close() })
-			defer stopClosingClient()
-			_ = server.serveClient(serverCtx, client)
-		}()
-	}
-}
-
 func (server *socks5Server) serveClient(ctx context.Context, client net.Conn) error {
 	if !server.access.allows(client.RemoteAddr()) {
 		return fmt.Errorf("SOCKS5-клиент вне разрешённой подсети")
@@ -216,7 +144,7 @@ func (server *socks5Server) serveClient(ctx context.Context, client net.Conn) er
 	}
 	switch request.command {
 	case socksCommandConnect:
-		return server.serveConnect(ctx, client, request)
+		return server.serveConnect(ctx, client, reader, request)
 	case socksCommandUDP:
 		if !server.udpEnabled {
 			_ = writeSocksReply(client, socksReplyNotAllowed, nil)
@@ -382,13 +310,18 @@ func (server *socks5Server) resolveIPv4(ctx context.Context, host string, port u
 	return "", fmt.Errorf("у %s нет IPv4-адреса", host)
 }
 
-func (server *socks5Server) serveConnect(ctx context.Context, client net.Conn, request socksRequest) error {
-	target, err := server.resolveIPv4(ctx, request.host, request.port)
+func (server *socks5Server) dialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, proxyConnectTimeout)
+	defer cancel()
+	target, err := server.resolveIPv4(dialCtx, host, port)
 	if err != nil {
-		_ = writeSocksReply(client, socksReplyUnreachable, nil)
-		return err
+		return nil, err
 	}
-	upstream, err := server.dialer.DialContext(ctx, "tcp4", target)
+	return server.dialer.DialContext(dialCtx, "tcp4", target)
+}
+
+func (server *socks5Server) serveConnect(ctx context.Context, client net.Conn, reader io.Reader, request socksRequest) error {
+	upstream, err := server.dialTCP(ctx, request.host, request.port)
 	if err != nil {
 		_ = writeSocksReply(client, socksReplyUnreachable, nil)
 		return err
@@ -399,56 +332,7 @@ func (server *socks5Server) serveConnect(ctx context.Context, client net.Conn, r
 	if err := writeSocksReply(client, socksReplyOK, upstream.LocalAddr()); err != nil {
 		return err
 	}
-	return relayBidirectional(client, upstream)
-}
-
-func relayBidirectional(left, right net.Conn) error {
-	errorsCh := make(chan error, 2)
-	copySide := func(destination, source net.Conn) {
-		_, err := io.Copy(destination, source)
-		if closer, ok := destination.(interface{ CloseWrite() error }); ok {
-			_ = closer.CloseWrite()
-		}
-		errorsCh <- err
-	}
-	go copySide(left, right)
-	go copySide(right, left)
-	first := <-errorsCh
-	second := <-errorsCh
-	if first != nil && !errors.Is(first, net.ErrClosed) {
-		return first
-	}
-	return second
-}
-
-type socksUDPFlow struct {
-	connection net.Conn
-	target     *net.UDPAddr
-	lastUsed   time.Time
-}
-
-func prepareSocksUDPFlowSlot(flows map[string]*socksUDPFlow, now time.Time) {
-	for key, flow := range flows {
-		if now.Sub(flow.lastUsed) >= socksUDPFlowIdle {
-			_ = flow.connection.Close()
-			delete(flows, key)
-		}
-	}
-	if len(flows) < socksMaxUDPFlows {
-		return
-	}
-	var oldestKey string
-	var oldestTime time.Time
-	for key, flow := range flows {
-		if oldestKey == "" || flow.lastUsed.Before(oldestTime) {
-			oldestKey = key
-			oldestTime = flow.lastUsed
-		}
-	}
-	if oldestKey != "" {
-		_ = flows[oldestKey].connection.Close()
-		delete(flows, oldestKey)
-	}
+	return relayProxyTCP(client, upstream, reader, proxyHalfCloseIdle)
 }
 
 func (server *socks5Server) serveUDPAssociation(ctx context.Context, control net.Conn, request socksRequest) error {
@@ -482,39 +366,51 @@ func (server *socks5Server) serveUDPAssociation(ctx context.Context, control net
 	}
 
 	associationCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	flows := &socksUDPFlows{
+		ctx: associationCtx, server: server, relay: relay,
+		flows: make(map[string]*socksUDPFlow), pending: make(map[string][][]byte),
+	}
+	stopRelay := context.AfterFunc(associationCtx, func() { _ = relay.Close() })
+	defer func() {
+		cancel()
+		_ = relay.Close()
+		stopRelay()
+		flows.close()
+	}()
 	go func() {
 		var one [1]byte
 		_, _ = control.Read(one[:])
 		cancel()
-		_ = relay.Close()
 	}()
 
-	flows := make(map[string]*socksUDPFlow)
-	defer func() {
-		for _, flow := range flows {
-			_ = flow.connection.Close()
-		}
-	}()
 	buffer := make([]byte, socksMaxUDPDatagram)
 	var clientAddress *net.UDPAddr
 	lastActivity := time.Now()
+	nextSweep := lastActivity.Add(socksUDPReadTick)
+	controlIP := net.ParseIP(controlHost)
 	for {
-		_ = relay.SetReadDeadline(time.Now().Add(socksUDPReadTick))
+		now := time.Now()
+		if !now.Before(nextSweep) {
+			if lastReply := flows.sweep(now); lastReply.After(lastActivity) {
+				lastActivity = lastReply
+			}
+			if now.Sub(lastActivity) >= socksUDPIdleTimeout {
+				return nil
+			}
+			nextSweep = now.Add(socksUDPReadTick)
+		}
+		_ = relay.SetReadDeadline(nextSweep)
 		size, source, err := relay.ReadFromUDP(buffer)
 		if err != nil {
 			if associationCtx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-				if time.Since(lastActivity) >= socksUDPIdleTimeout {
-					return nil
-				}
 				continue
 			}
 			return err
 		}
-		if !source.IP.Equal(net.ParseIP(controlHost)) {
+		if !source.IP.Equal(controlIP) {
 			continue
 		}
 		if clientAddress == nil {
@@ -522,37 +418,16 @@ func (server *socks5Server) serveUDPAssociation(ctx context.Context, control net
 				continue
 			}
 			clientAddress = source
+			flows.client = source
 		} else if !source.IP.Equal(clientAddress.IP) || source.Port != clientAddress.Port {
 			continue
 		}
-		lastActivity = time.Now()
 		target, payload, err := parseSocksUDPDatagram(buffer[:size])
 		if err != nil {
 			continue
 		}
-		resolved, err := server.resolveIPv4(associationCtx, target.host, target.port)
-		if err != nil {
-			continue
-		}
-		now := time.Now()
-		flow := flows[resolved]
-		if flow == nil {
-			prepareSocksUDPFlowSlot(flows, now)
-			connection, err := server.dialer.DialContext(associationCtx, "udp4", resolved)
-			if err != nil {
-				continue
-			}
-			udpTarget, err := net.ResolveUDPAddr("udp4", resolved)
-			if err != nil {
-				_ = connection.Close()
-				continue
-			}
-			flow = &socksUDPFlow{connection: connection, target: udpTarget, lastUsed: now}
-			flows[resolved] = flow
-			go relaySocksUDPResponses(associationCtx, relay, clientAddress, flow)
-		}
-		flow.lastUsed = now
-		_, _ = flow.connection.Write(payload)
+		lastActivity = time.Now()
+		flows.forward(target, payload)
 	}
 }
 
@@ -577,27 +452,6 @@ func parseSocksUDPDatagram(packet []byte) (socksRequest, []byte, error) {
 		return socksRequest{}, nil, fmt.Errorf("пустая UDP-датаграмма SOCKS5")
 	}
 	return socksRequest{host: host, port: binary.BigEndian.Uint16(portBytes[:])}, payload, nil
-}
-
-func relaySocksUDPResponses(ctx context.Context, relay *net.UDPConn, client *net.UDPAddr, flow *socksUDPFlow) {
-	buffer := make([]byte, socksMaxUDPDatagram)
-	for {
-		_ = flow.connection.SetReadDeadline(time.Now().Add(socksUDPReadTick))
-		size, err := flow.connection.Read(buffer)
-		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
-				return
-			}
-			if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
-				continue
-			}
-			return
-		}
-		packet, err := buildSocksUDPDatagram(flow.target, buffer[:size])
-		if err == nil {
-			_, _ = relay.WriteToUDP(packet, client)
-		}
-	}
 }
 
 func buildSocksUDPDatagram(address *net.UDPAddr, payload []byte) ([]byte, error) {

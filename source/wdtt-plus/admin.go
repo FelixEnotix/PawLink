@@ -193,6 +193,7 @@ type adminPasswordInfo struct {
 	DownBytes       int64              `json:"down_bytes,omitempty"`
 	UpBytes         int64              `json:"up_bytes,omitempty"`
 	DeviceID        string             `json:"device_id,omitempty"`
+	InUse           bool               `json:"in_use"`
 	DeviceName      string             `json:"device_name,omitempty"`
 	DeviceIP        string             `json:"device_ip,omitempty"`
 	DeviceLastSeen  int64              `json:"device_last_seen,omitempty"`
@@ -487,6 +488,9 @@ func applyLiveAdminEffects(configDir string, loaded *Database, args []string, re
 		}
 		serverWrapKeys.RemovePassword(snapshot.password)
 	case "unbind":
+		if snapshot.device != nil {
+			closeAccessDeviceWorkers(accessIdentity{id: "pass:" + wrapKeyID(snapshot.password)}, snapshot.device.DeviceID)
+		}
 		if shouldRemoveAdminSnapshotPeer(loaded, snapshot) {
 			removePeerFromWG(wgDev, snapshot.device)
 		}
@@ -1259,6 +1263,7 @@ func buildAdminPasswordInfo(loaded *Database, password string, entry *PasswordEn
 		info.Status = "deactivated"
 	}
 	if entry.DeviceID != "" {
+		info.InUse = info.Status == "active" && accessDeviceBusy(password, entry.DeviceID, entry.claimUntil)
 		if dev := loaded.Devices[entry.DeviceID]; dev != nil {
 			info.DeviceName = deviceDisplayName(dev)
 			info.DeviceIP = dev.IP
@@ -2225,6 +2230,7 @@ func unbindPasswordDeviceAdminAt(loaded *Database, entry *PasswordEntry, ts int6
 	oldDeviceID := entry.DeviceID
 	markActiveBindUnbound(entry, oldDeviceID, ts)
 	entry.DeviceID = ""
+	entry.claimUntil = time.Time{}
 	if _, isAdminDevice := adminDeviceIDSet(loaded)[oldDeviceID]; !isAdminDevice && !databaseUsesDeviceID(loaded, oldDeviceID) {
 		delete(loaded.Devices, oldDeviceID)
 	}

@@ -237,6 +237,7 @@ type ClientDevice struct {
 }
 
 type PasswordEntry struct {
+	ReservedUntil  int64                    `json:"reserved_until,omitempty"`
 	DeviceID       string                   `json:"device_id"`  // пусто = ещё не привязан
 	ExpiresAt      int64                    `json:"expires_at"` // unix timestamp
 	PurgeAfter     int64                    `json:"purge_after,omitempty"`
@@ -1849,7 +1850,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				deviceLogRef(deviceID),
 			)
 			dbMutex.Unlock()
-		} else if valid && isGenPass && entry.DeviceID != "" && entry.DeviceID != deviceID {
+		} else if valid && isGenPass && entry.DeviceID != "" && entry.DeviceID != deviceID && accessDeviceBusy(identity, entry.DeviceID, entry.ReservedUntil) {
 			previousHistoryLength := len(entry.BindHistory)
 			appendBindHistory(entry, BindHistoryEntry{
 				DeviceID:   deviceID,
@@ -1875,15 +1876,20 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		} else if valid {
 			newlyBound := false
 			previousDeviceID := ""
+			previousReservedUntil := int64(0)
 			previousHistoryLength := 0
 			previousAdminDeviceIDs := append([]string(nil), db.AdminProfile.DeviceIDs...)
 			if entry != nil {
 				previousDeviceID = entry.DeviceID
+				previousReservedUntil = entry.ReservedUntil
 				previousHistoryLength = len(entry.BindHistory)
 			}
 
 			// Привязываем пароль к устройству при первом использовании
-			if isGenPass && entry.DeviceID == "" {
+			if isGenPass {
+				entry.ReservedUntil = nowUnix + 90
+			}
+			if isGenPass && entry.DeviceID != deviceID {
 				entry.DeviceID = deviceID
 				newlyBound = true
 				log.Printf(
@@ -1937,6 +1943,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 					}
 					if entry != nil {
 						entry.DeviceID = previousDeviceID
+						entry.ReservedUntil = previousReservedUntil
 						entry.BindHistory = entry.BindHistory[:previousHistoryLength]
 					}
 					db.AdminProfile.DeviceIDs = previousAdminDeviceIDs
@@ -1945,6 +1952,12 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				}
 			}
 			if dev != nil {
+				if previousDeviceID != "" && previousDeviceID != deviceID {
+					closePasswordSessions(password)
+					if !databaseUsesDeviceIDExcept(db, previousDeviceID, password) {
+						removePeerFromWG(wgDev, db.Devices[previousDeviceID])
+					}
+				}
 				connDevice = dev
 				authorized = true
 				configResponse = buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
@@ -2167,6 +2180,9 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 			nn, err := clientConn.Read(*b)
 			if err != nil {
 				return
+			}
+			if runtimeLease != nil {
+				runtimeLease.lastPacket.Store(time.Now().Unix())
 			}
 			// Reply to DTLS keepalive packets so clients can detect silent UDP stalls.
 			if nn == 1 && (*b)[0] == dtlsKeepaliveByte {

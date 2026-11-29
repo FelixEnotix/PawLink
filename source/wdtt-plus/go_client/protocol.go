@@ -54,6 +54,8 @@ func parseConfigResponse(resp string) (string, error) {
 			return "", fmt.Errorf("FATAL_AUTH: срок действия пароля истёк")
 		case "device_mismatch":
 			return "", fmt.Errorf("FATAL_AUTH: пароль привязан к другому устройству")
+		case "device_in_use":
+			return "", fmt.Errorf("FATAL_AUTH: подключение используется на другом устройстве")
 		default:
 			return "", fmt.Errorf("FATAL_AUTH: доступ запрещён (%s)", reason)
 		}

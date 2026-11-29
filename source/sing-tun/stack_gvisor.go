@@ -5,6 +5,7 @@ package tun
 import (
 	"context"
 	"net/netip"
+	"runtime"
 	"time"
 
 	E "github.com/metacubex/sing/common/exceptions"
@@ -87,7 +88,17 @@ func (t *GVisor) Start() error {
 	if err != nil {
 		return err
 	}
-	linkEndpoint = &LinkEndpointFilter{linkEndpoint, t.broadcastAddr, t.tun}
+	filtered := &LinkEndpointFilter{linkEndpoint, t.broadcastAddr, t.tun}
+	linkEndpoint = filtered
+	if runtime.GOOS == "android" {
+		// The filter embeds LinkEndpoint, which has no optional GSO methods.
+		if gso, ok := filtered.LinkEndpoint.(stack.GSOEndpoint); ok && gso.SupportedGSO() == stack.GVisorGSOSupported {
+			linkEndpoint = struct {
+				*LinkEndpointFilter
+				stack.GSOEndpoint
+			}{filtered, gso}
+		}
+	}
 	ipStack, err := NewGVisorStackWithOptions(linkEndpoint, nicOptions)
 	if err != nil {
 		return err
@@ -157,16 +168,23 @@ func NewGVisorStackWithOptions(ep stack.LinkEndpoint, opts stack.NICOptions) (*s
 	})
 	ipStack.SetSpoofing(DefaultNIC, true)
 	ipStack.SetPromiscuousMode(DefaultNIC, true)
-	bufSize := 20 * 1024
+	const initialTCPBuffer = 20 * 1024
+	sendInitial, sendMax, receiveMax := initialTCPBuffer, initialTCPBuffer, initialTCPBuffer
+	if runtime.GOOS == "android" {
+		// Keep short connections small while letting gVisor size active TCP queues.
+		// The limit applies independently to each direction of each connection.
+		sendInitial, sendMax = 48*1024, 192*1024
+		receiveMax = 128 * 1024
+	}
 	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPReceiveBufferSizeRangeOption{
 		Min:     1,
-		Default: bufSize,
-		Max:     bufSize,
+		Default: initialTCPBuffer,
+		Max:     receiveMax,
 	})
 	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &tcpip.TCPSendBufferSizeRangeOption{
 		Min:     1,
-		Default: bufSize,
-		Max:     bufSize,
+		Default: sendInitial,
+		Max:     sendMax,
 	})
 	sOpt := tcpip.TCPSACKEnabled(true)
 	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &sOpt)

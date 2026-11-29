@@ -183,6 +183,7 @@ type adminDeviceInfo struct {
 }
 
 type adminPasswordInfo struct {
+	InUse           bool               `json:"in_use"`
 	Password        string             `json:"password"`
 	Label           string             `json:"label,omitempty"`
 	VkHash          string             `json:"vk_hash,omitempty"`
@@ -487,6 +488,7 @@ func applyLiveAdminEffects(configDir string, loaded *Database, args []string, re
 		}
 		serverWrapKeys.RemovePassword(snapshot.password)
 	case "unbind":
+		closePasswordSessions(snapshot.password)
 		if shouldRemoveAdminSnapshotPeer(loaded, snapshot) {
 			removePeerFromWG(wgDev, snapshot.device)
 		}
@@ -1247,6 +1249,14 @@ func buildAdminPasswordInfo(loaded *Database, password string, entry *PasswordEn
 	info.DownBytes = entry.DownBytes
 	info.UpBytes = entry.UpBytes
 	info.DeviceID = entry.DeviceID
+	info.InUse = entry.DeviceID != "" && entry.ReservedUntil > time.Now().Unix()
+	accessRuntimes.mu.Lock()
+	for _, runtime := range accessRuntimes.items {
+		if runtime.identity.password == password && runtime.currentDevice == entry.DeviceID && runtime.activeWorkers > 0 && time.Now().Unix()-runtime.lastPacket.Load() < 90 {
+			info.InUse = true
+		}
+	}
+	accessRuntimes.mu.Unlock()
 	info.BindEventsCount = len(entry.BindHistory)
 	info.Traffic = buildAdminTrafficPeriod(entry.Traffic, entry.DownBytes, entry.UpBytes)
 	info.BindHistory = append([]BindHistoryEntry(nil), entry.BindHistory...)
@@ -1495,7 +1505,23 @@ func adminUnbindPassword(configDir string, loaded *Database, args []string) (adm
 	if !exists || entry == nil {
 		return adminResponse{}, errors.New("пароль не найден")
 	}
+	fs := flag.NewFlagSet("unbind", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.String("password", "", "")
+	deviceID := fs.String("device-id", "", "")
+	if err := fs.Parse(args); err != nil {
+		return adminResponse{}, err
+	}
+	target := strings.TrimSpace(*deviceID)
+	if len(target) > 128 {
+		return adminResponse{}, errors.New("неверный идентификатор устройства")
+	}
 	unbindPasswordDeviceAdmin(loaded, entry)
+	entry.DeviceID = target
+	entry.ReservedUntil = 0
+	if target != "" {
+		entry.ReservedUntil = time.Now().Unix() + 90
+	}
 	if err := saveAdminDB(configDir, loaded); err != nil {
 		return adminResponse{}, err
 	}
@@ -2165,6 +2191,9 @@ func adminPasswordArg(command string, args []string) (string, error) {
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	password := fs.String("password", "", "пароль клиента")
+	if command == "unbind" {
+		fs.String("device-id", "", "устройство назначения")
+	}
 	if err := fs.Parse(args); err != nil {
 		return "", err
 	}

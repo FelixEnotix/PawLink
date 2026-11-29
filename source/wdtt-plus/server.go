@@ -50,7 +50,7 @@ import (
 )
 
 const (
-	wdttServerVersion     = "20"
+	wdttServerVersion     = "21"
 	wgIfaceName           = "wdtt0"
 	wgServerAddr          = "10.66.66.1"
 	wgServerCIDR          = wgServerAddr + "/24"
@@ -252,7 +252,8 @@ type ClientDevice struct {
 }
 
 type PasswordEntry struct {
-	DeviceID       string                   `json:"device_id"`  // пусто = ещё не привязан
+	DeviceID       string `json:"device_id"` // пусто = ещё не привязан
+	claimUntil     time.Time
 	ExpiresAt      int64                    `json:"expires_at"` // unix timestamp
 	PurgeAfter     int64                    `json:"purge_after,omitempty"`
 	DownBytes      int64                    `json:"down_bytes"` // скачано клиентом
@@ -1852,6 +1853,10 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 			_, _ = clientConn.Write([]byte("DENIED:wrong_password"))
 			return
 		}
+		if strings.TrimSpace(deviceID) == "" {
+			_, _ = clientConn.Write([]byte("DENIED:invalid_device"))
+			return
+		}
 		remoteIP := remoteIPFromAddr(clientConn.RemoteAddr())
 		nowUnix := time.Now().Unix()
 		authorized := false
@@ -1872,7 +1877,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				deviceLogRef(deviceID),
 			)
 			dbMutex.Unlock()
-		} else if valid && isGenPass && entry.DeviceID != "" && entry.DeviceID != deviceID {
+		} else if valid && isGenPass && entry.DeviceID != deviceID && accessDeviceBusy(password, entry.DeviceID, entry.claimUntil) {
 			previousHistoryLength := len(entry.BindHistory)
 			appendBindHistory(entry, BindHistoryEntry{
 				DeviceID:   deviceID,
@@ -1881,13 +1886,12 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				Country:    deviceInfo.Country,
 				EventAt:    nowUnix,
 				Status:     "denied_mismatch",
-				Note:       "пароль уже привязан к другому устройству",
+				Note:       "подключение используется на другом устройстве",
 			})
 			if err := saveDB(); err != nil {
 				entry.BindHistory = entry.BindHistory[:previousHistoryLength]
 			}
-			// Пароль уже привязан к другому устройству
-			clientConn.Write([]byte("DENIED:device_mismatch"))
+			clientConn.Write([]byte("DENIED:device_in_use"))
 			log.Printf(
 				"[WG] Отказ: пароль %s уже привязан; сохранённое устройство %s, запрос %s",
 				maskPassword(password),
@@ -1898,17 +1902,22 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		} else if valid {
 			newlyBound := false
 			previousDeviceID := ""
-			previousHistoryLength := 0
+			var previousHistory []BindHistoryEntry
+			var previousClaimUntil time.Time
 			previousAdminDeviceIDs := append([]string(nil), db.AdminProfile.DeviceIDs...)
 			if entry != nil {
 				previousDeviceID = entry.DeviceID
-				previousHistoryLength = len(entry.BindHistory)
+				previousHistory = append([]BindHistoryEntry(nil), entry.BindHistory...)
+				previousClaimUntil = entry.claimUntil
 			}
 
-			// Привязываем пароль к устройству при первом использовании
-			if isGenPass && entry.DeviceID == "" {
+			if isGenPass && !accessDeviceBusy(password, entry.DeviceID, entry.claimUntil) {
+				entry.claimUntil = time.Now().Add(30 * time.Second)
+			}
+			if isGenPass && entry.DeviceID != deviceID {
 				entry.DeviceID = deviceID
 				newlyBound = true
+				markActiveBindUnbound(entry, previousDeviceID, nowUnix)
 				log.Printf(
 					"[WG] Пароль %s привязан к устройству %s",
 					maskPassword(password),
@@ -1939,7 +1948,14 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 			} else {
 				applyDeviceInfo(dev, deviceInfo, remoteIP, nowUnix)
 			}
+			var oldDevice *ClientDevice
 			if dev != nil {
+				if newlyBound && previousDeviceID != "" && !databaseUsesDeviceID(db, previousDeviceID) {
+					if _, admin := adminDeviceIDSet(db)[previousDeviceID]; !admin {
+						oldDevice = db.Devices[previousDeviceID]
+						delete(db.Devices, previousDeviceID)
+					}
+				}
 				if newlyBound {
 					appendBindHistory(entry, BindHistoryEntry{
 						DeviceID:   deviceID,
@@ -1958,9 +1974,8 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 					} else {
 						delete(db.Devices, deviceID)
 					}
-					if entry != nil {
-						entry.DeviceID = previousDeviceID
-						entry.BindHistory = entry.BindHistory[:previousHistoryLength]
+					if oldDevice != nil {
+						db.Devices[previousDeviceID] = oldDevice
 					}
 					db.AdminProfile.DeviceIDs = previousAdminDeviceIDs
 					dev = nil
@@ -1968,12 +1983,24 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				}
 			}
 			if dev != nil {
+				if newlyBound && previousDeviceID != "" {
+					closeAccessDeviceWorkers(identity, previousDeviceID)
+					removePeerFromWG(wgDev, oldDevice)
+				}
 				authorized = true
 				snapshot := *dev
 				connDevice = &snapshot
 				configResponse = transportCapabilities() + buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
 			} else {
-				configResponse = "NOCONF"
+				if entry != nil {
+					entry.DeviceID = previousDeviceID
+					entry.BindHistory = previousHistory
+					entry.claimUntil = previousClaimUntil
+				}
+				db.AdminProfile.DeviceIDs = previousAdminDeviceIDs
+				if configResponse == "" {
+					configResponse = "NOCONF"
+				}
 			}
 			dbMutex.Unlock()
 		} else {
@@ -2027,6 +2054,9 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		if !workerAdmitted {
 			workerAdmitted = true
 			defer releaseWorker()
+		}
+		if transportSession == "" && !identifyAccessWorker(workerLease, deviceID) {
+			return
 		}
 		_, _ = clientConn.Write([]byte(configResponse))
 
@@ -2111,7 +2141,17 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 		relayAttachment.lease.Store(workerLease)
 	}
 	if connDevice != nil {
+		dbMutex.Lock()
+		if !accessDeviceMatchesLocked(identity, connDevice.DeviceID) {
+			dbMutex.Unlock()
+			return
+		}
 		upsertPeerInWG(wgDev, connDevice)
+		workerLease.lastPacket.Store(time.Now().UnixNano())
+		if entry := db.Passwords[identity.password]; !identity.isMain && entry != nil {
+			entry.claimUntil = time.Time{}
+		}
+		dbMutex.Unlock()
 	}
 
 	if useUplink {
@@ -2220,6 +2260,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 			if err != nil {
 				return
 			}
+			workerLease.lastPacket.Store(time.Now().UnixNano())
 			if relayAttachment != nil && relayAttachment.queue != nil {
 				relayAttachment.queue.received.Add(uint64(nn))
 			}

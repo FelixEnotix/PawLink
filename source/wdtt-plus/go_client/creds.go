@@ -974,6 +974,9 @@ func requestWebViewCaptcha(ctx context.Context, streamID int, captchaErr *VkCapt
 	requestID := nextCaptchaRequestID(streamID)
 	resultCh, unregisterResultWaiter := registerCaptchaResultWaiter(requestID)
 	defer unregisterResultWaiter()
+	if mode == "manual" {
+		defer fmt.Printf("CAPTCHA_DONE|%s\n", requestID)
+	}
 
 	fmt.Printf("CAPTCHA_SOLVE|%s|%s|%s|%s\n", requestID, mode, captchaErr.RedirectURI, captchaErr.SessionToken)
 

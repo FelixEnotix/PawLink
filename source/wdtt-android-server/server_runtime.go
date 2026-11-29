@@ -143,6 +143,7 @@ func (b *tokenBucket) refill(now time.Time) {
 }
 
 type accessRuntime struct {
+	lastPacket     atomic.Int64
 	identity       accessIdentity
 	activeWorkers  int
 	everConnected  bool
@@ -299,6 +300,13 @@ func acquireAccessWorkerForSession(
 		return nil, nil, func() {}, false
 	}
 
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+	if db != nil {
+		if entry := db.Passwords[identity.password]; entry != nil && entry.DeviceID != "" && entry.DeviceID != deviceID {
+			return nil, nil, func() {}, false
+		}
+	}
 	staleConnections := make([]net.Conn, 0)
 	accessRuntimes.mu.Lock()
 	item := accessRuntimes.getOrCreateLocked(identity)
@@ -387,6 +395,13 @@ func activateAccessSession(lease *accessWorkerLease, deviceID, session string) b
 		return false
 	}
 
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+	if db != nil {
+		if entry := db.Passwords[lease.runtime.identity.password]; entry != nil && entry.DeviceID != "" && entry.DeviceID != deviceID {
+			return false
+		}
+	}
 	item := lease.runtime
 	staleConnections := make([]net.Conn, 0)
 	accessRuntimes.mu.Lock()
@@ -461,15 +476,32 @@ func recordAccessTraffic(runtime *accessRuntime, downBytes, upBytes int64) {
 }
 
 func flushAccessTraffic() {
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+	if db == nil {
+		return
+	}
+
 	accessRuntimes.mu.Lock()
 	items := make([]*accessRuntime, 0, len(accessRuntimes.items))
-	for _, item := range accessRuntimes.items {
+	for id, item := range accessRuntimes.items {
 		items = append(items, item)
+		if item.activeWorkers != 0 {
+			continue
+		}
+		identity := item.identity
+		entry := db.Passwords[identity.password]
+		retired := entry == nil || entry.IsDeactivated || isPasswordExpired(entry)
+		if identity.isMain {
+			retired = db.MainPassword != identity.password
+		}
+		if retired {
+			// The detached item stays alive until its pending counters have been drained below.
+			delete(accessRuntimes.items, id)
+		}
 	}
 	accessRuntimes.mu.Unlock()
 
-	dbMutex.Lock()
-	defer dbMutex.Unlock()
 	for _, item := range items {
 		down := item.pendingDown.Swap(0)
 		up := item.pendingUp.Swap(0)
@@ -768,4 +800,33 @@ func readProcUDPDrops() (uint64, error) {
 		return drops, nil
 	}
 	return 0, errors.New("/proc/net/snmp has no Udp rows")
+}
+
+// dbMutex must be held by the caller. Only authenticated incoming packets renew occupancy.
+func accessDeviceBusy(identity accessIdentity, device string, reservedUntil int64) bool {
+	if reservedUntil > time.Now().Unix() {
+		return true
+	}
+	accessRuntimes.mu.Lock()
+	defer accessRuntimes.mu.Unlock()
+	item := accessRuntimes.items[identity.id]
+	return item != nil && item.currentDevice == device && item.activeWorkers > 0 && time.Now().Unix()-item.lastPacket.Load() < 90
+}
+func closePasswordSessions(password string) {
+	var connections []net.Conn
+	accessRuntimes.mu.Lock()
+	for _, item := range accessRuntimes.items {
+		if item.identity.password != password {
+			continue
+		}
+		for worker := range item.workers {
+			if worker.connection != nil {
+				connections = append(connections, worker.connection)
+			}
+		}
+	}
+	accessRuntimes.mu.Unlock()
+	for _, connection := range connections {
+		_ = connection.Close()
+	}
 }

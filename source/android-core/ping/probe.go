@@ -17,10 +17,13 @@ const (
 
 var URLTestTargets = []string{
 	"https://www.gstatic.com/generate_204",
-	"http://www.gstatic.com/generate_204",
-	"http://connectivitycheck.gstatic.com/generate_204",
-	"http://cp.cloudflare.com/generate_204",
+	"https://cp.cloudflare.com/generate_204",
+	"https://connectivitycheck.gstatic.com/generate_204",
+	"https://www.google.com/generate_204",
 }
+
+var noContent, _ = utils.NewUnsignedRanges[uint16]("204")
+var okResponse, _ = utils.NewUnsignedRanges[uint16]("200")
 
 const WireGuardFallbackTarget = "https://cp.cloudflare.com/"
 
@@ -32,7 +35,7 @@ func MeasureQuick(parent context.Context, tester URLTester, budget time.Duration
 	for _, target := range targets {
 		go func(target string) {
 			cold := false
-			delay, err := tester.URLTest(adapter.WithColdOnlyFlag(ctx, &cold), target, nil)
+			delay, err := tester.URLTest(adapter.WithColdOnlyFlag(ctx, &cold), target, noContent)
 			value := -1
 			if err == nil && !cold && int(delay) >= MinUsefulDelayMS && int(delay) < int(budget/time.Millisecond) {
 				value = int(delay)
@@ -82,7 +85,11 @@ func measureTargets(ctx context.Context, tester URLTester, wireGuardFallback boo
 	measure := func(target string) {
 		cold := false
 		probeCtx, cancel := context.WithTimeout(adapter.WithColdOnlyFlag(ctx, &cold), timeout)
-		delay, err := tester.URLTest(probeCtx, target, nil)
+		expected := noContent
+		if target == WireGuardFallbackTarget {
+			expected = okResponse
+		}
+		delay, err := tester.URLTest(probeCtx, target, expected)
 		cancel()
 		if err != nil || !usableDelay(int(delay), timeout) {
 			return
@@ -113,7 +120,7 @@ func measureTargets(ctx context.Context, tester URLTester, wireGuardFallback boo
 			go func(target string) {
 				cold := false
 				probeCtx, cancel := context.WithTimeout(adapter.WithColdOnlyFlag(altCtx, &cold), timeout)
-				delay, err := tester.URLTest(probeCtx, target, nil)
+				delay, err := tester.URLTest(probeCtx, target, noContent)
 				cancel()
 				answers <- answer{int(delay), cold, err == nil && usableDelay(int(delay), timeout)}
 			}(target)
@@ -138,12 +145,6 @@ func measureTargets(ctx context.Context, tester URLTester, wireGuardFallback boo
 		measure(WireGuardFallbackTarget)
 	}
 
-	if len(delays) == 0 && len(colds) >= 2 && samples >= 2 && !wireGuardFallback {
-		return -1
-	}
-	if len(delays) == 0 {
-		delays = colds
-	}
 	if len(delays) == 0 {
 		return -1
 	}

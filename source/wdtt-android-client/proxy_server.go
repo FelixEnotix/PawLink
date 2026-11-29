@@ -10,10 +10,14 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-const proxyMaxClients = 64
+const (
+	proxyConnectTimeout = 15 * time.Second
+	proxyHalfCloseIdle  = 30 * time.Second
+)
 
 type proxyListener struct {
 	listener net.Listener
@@ -51,6 +55,73 @@ type bufferedProxyConn struct {
 
 func (connection *bufferedProxyConn) Read(buffer []byte) (int, error) {
 	return connection.reader.Read(buffer)
+}
+
+func (connection *bufferedProxyConn) CloseWrite() error {
+	return closeProxyWrite(connection.Conn)
+}
+
+func closeProxyWrite(connection net.Conn) error {
+	if closer, ok := connection.(interface{ CloseWrite() error }); ok {
+		return closer.CloseWrite()
+	}
+	return nil
+}
+
+type proxyRelayWriter struct {
+	conn      net.Conn
+	started   time.Time
+	lastWrite *atomic.Int64
+}
+
+func (writer proxyRelayWriter) Write(data []byte) (int, error) {
+	n, err := writer.conn.Write(data)
+	if n > 0 {
+		writer.lastWrite.Store(time.Since(writer.started).Nanoseconds())
+	}
+	return n, err
+}
+
+func relayProxyTCP(client, upstream net.Conn, clientReader io.Reader, halfCloseIdle time.Duration) error {
+	started := time.Now()
+	var lastWrite atomic.Int64
+	results := make(chan error, 2)
+	copySide := func(destination net.Conn, source io.Reader) {
+		_, err := io.Copy(proxyRelayWriter{destination, started, &lastWrite}, source)
+		if err == nil {
+			err = closeProxyWrite(destination)
+		}
+		results <- err
+	}
+	go copySide(upstream, clientReader)
+	go copySide(client, upstream)
+	interrupt := func() {
+		_ = client.Close()
+		_ = upstream.Close()
+		<-results
+	}
+	if err := <-results; err != nil {
+		interrupt()
+		return err
+	}
+	// Preserve a response after FIN, but reclaim the slot if the remaining side stops writing.
+	halfClosedAt := time.Since(started)
+	timer := time.NewTimer(halfCloseIdle)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-results:
+			return err
+		case <-timer.C:
+			lastActivity := max(halfClosedAt, time.Duration(lastWrite.Load()))
+			remaining := halfCloseIdle - (time.Since(started) - lastActivity)
+			if remaining <= 0 {
+				interrupt()
+				return context.DeadlineExceeded
+			}
+			timer.Reset(remaining)
+		}
+	}
 }
 
 func validateProxyListenAddresses(
@@ -92,8 +163,6 @@ func validateProxyListenAddresses(
 }
 
 // runUnifiedProxyServer owns every local listener for one WDTT userspace tunnel.
-// The semaphore is intentionally shared by all addresses and protocols so the
-// Auto + Both combination cannot multiply the client limit.
 func runUnifiedProxyServer(
 	ctx context.Context,
 	mode string,
@@ -154,7 +223,7 @@ func runUnifiedProxyServer(
 		onReady(readyAddresses)
 	}
 
-	clientSlots := make(chan struct{}, proxyMaxClients)
+	admission := newProxyAdmission()
 	errorsCh := make(chan error, len(listeners))
 	var accepts sync.WaitGroup
 	var clients sync.WaitGroup
@@ -174,16 +243,14 @@ func runUnifiedProxyServer(
 					}
 					return
 				}
-				select {
-				case clientSlots <- struct{}{}:
-				default:
+				if !admission.acquire(serverCtx) {
 					_ = client.Close()
-					continue
+					return
 				}
 				clients.Add(1)
 				go func() {
 					defer clients.Done()
-					defer func() { <-clientSlots }()
+					defer admission.release()
 					defer client.Close()
 					stopClosingClient := context.AfterFunc(serverCtx, func() { _ = client.Close() })
 					defer stopClosingClient()

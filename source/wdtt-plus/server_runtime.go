@@ -174,6 +174,70 @@ type accessWorkerLease struct {
 	runtime    *accessRuntime
 	connection net.Conn
 	session    string
+	device     string
+	lastPacket atomic.Int64
+}
+
+// The caller holds dbMutex while checking or changing the owner.
+func accessDeviceBusy(password, device string, claimUntil time.Time) bool {
+	if device == "" {
+		return false
+	}
+	now := time.Now()
+	if now.Before(claimUntil) {
+		return true
+	}
+	accessRuntimes.mu.Lock()
+	defer accessRuntimes.mu.Unlock()
+	item := accessRuntimes.items["pass:"+wrapKeyID(password)]
+	if item == nil {
+		return false
+	}
+	for worker := range item.workers {
+		if worker.device == device && !worker.retired.Load() &&
+			now.Sub(time.Unix(0, worker.lastPacket.Load())) < dtlsClientIdleTimeout {
+			return true
+		}
+	}
+	return false
+}
+
+// The caller holds dbMutex so the previous owner cannot register another worker.
+func closeAccessDeviceWorkers(identity accessIdentity, device string) {
+	var connections []net.Conn
+	accessRuntimes.mu.Lock()
+	if item := accessRuntimes.items[identity.id]; item != nil {
+		for worker := range item.workers {
+			if worker.device == device && worker.connection != nil {
+				worker.retired.Store(true)
+				connections = append(connections, worker.connection)
+			}
+		}
+	}
+	accessRuntimes.mu.Unlock()
+	for _, connection := range connections {
+		_ = connection.Close()
+	}
+}
+
+func accessDeviceMatchesLocked(identity accessIdentity, device string) bool {
+	if identity.isMain || db == nil {
+		return true
+	}
+	entry := db.Passwords[identity.password]
+	return entry != nil && entry.DeviceID == device && !entry.IsDeactivated && !isPasswordExpired(entry)
+}
+
+func identifyAccessWorker(lease *accessWorkerLease, device string) bool {
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+	if !accessDeviceMatchesLocked(lease.runtime.identity, device) {
+		return false
+	}
+	accessRuntimes.mu.Lock()
+	lease.device = device
+	accessRuntimes.mu.Unlock()
+	return true
 }
 
 type accessRuntimeRegistry struct {
@@ -314,6 +378,12 @@ func acquireAccessWorkerForSession(
 		return nil, nil, func() {}, false
 	}
 
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+	if !accessDeviceMatchesLocked(identity, deviceID) {
+		return nil, nil, func() {}, false
+	}
+
 	staleConnections := make([]net.Conn, 0)
 	var ref pathprobe.Worker
 	if len(workerRef) > 0 {
@@ -393,6 +463,7 @@ func acquireAccessWorkerForSession(
 		runtime:    item,
 		connection: connection,
 		session:    session,
+		device:     deviceID,
 	}
 	item.workers[lease] = struct{}{}
 	if item.activeWorkers == 0 && item.everConnected && !item.disconnectedAt.IsZero() {
@@ -436,12 +507,18 @@ func activateAccessSession(lease *accessWorkerLease, deviceID, session string) b
 	}
 
 	item := lease.runtime
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+	if !accessDeviceMatchesLocked(item.identity, deviceID) {
+		return false
+	}
 	staleConnections := make([]net.Conn, 0)
 	accessRuntimes.mu.Lock()
 	if _, exists := item.workers[lease]; !exists {
 		accessRuntimes.mu.Unlock()
 		return false
 	}
+	lease.device = deviceID
 	switch {
 	case item.currentSession == "":
 		item.currentDevice = deviceID
@@ -467,6 +544,7 @@ func activateAccessSession(lease *accessWorkerLease, deviceID, session string) b
 			if worker == lease || worker.session == session {
 				continue
 			}
+			worker.retired.Store(true)
 			if worker.connection != nil {
 				staleConnections = append(staleConnections, worker.connection)
 			}
@@ -509,15 +587,32 @@ func recordAccessTraffic(runtime *accessRuntime, downBytes, upBytes int64) {
 }
 
 func flushAccessTraffic() {
+	dbMutex.Lock()
+	defer dbMutex.Unlock()
+	if db == nil {
+		return
+	}
+
 	accessRuntimes.mu.Lock()
 	items := make([]*accessRuntime, 0, len(accessRuntimes.items))
-	for _, item := range accessRuntimes.items {
+	for id, item := range accessRuntimes.items {
 		items = append(items, item)
+		if item.activeWorkers != 0 {
+			continue
+		}
+		identity := item.identity
+		entry := db.Passwords[identity.password]
+		retired := entry == nil || entry.IsDeactivated || isPasswordExpired(entry)
+		if identity.isMain {
+			retired = db.MainPassword != identity.password
+		}
+		if retired {
+			// The detached item stays alive until its pending counters have been drained below.
+			delete(accessRuntimes.items, id)
+		}
 	}
 	accessRuntimes.mu.Unlock()
 
-	dbMutex.Lock()
-	defer dbMutex.Unlock()
 	for _, item := range items {
 		down := item.pendingDown.Swap(0)
 		up := item.pendingUp.Swap(0)

@@ -271,6 +271,9 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 	}
 
 	_ = resp.Body.Close()
+	if expectedStatus != nil && !expectedStatus.Check(uint16(resp.StatusCode)) {
+		return 0, fmt.Errorf("unexpected HTTP status: %d", resp.StatusCode)
+	}
 	// PawLink: remember the first measurement. Upstream kept the original start
 	// time when the second request failed, so a stalled second request reported
 	// the whole probe timeout (e.g. 8000 ms) as a successful delay.
@@ -291,6 +294,10 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		if ignoredErr == nil {
 			resp = secondResp
 			_ = resp.Body.Close()
+			if expectedStatus != nil && !expectedStatus.Check(uint16(resp.StatusCode)) {
+				cancelSecond()
+				return 0, fmt.Errorf("unexpected HTTP status: %d", resp.StatusCode)
+			}
 			elapsed = time.Since(second)
 		}
 		cancelSecond()

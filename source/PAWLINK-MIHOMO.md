@@ -1,6 +1,6 @@
 # mihomo v1.19.30 (PawLink patch)
 
-Copy of `github.com/metacubex/mihomo@v1.19.30` with eight changes.
+Based on `github.com/metacubex/mihomo@v1.19.30` with eight PawLink changes and targeted upstream fixes.
 
 1. `tunnel/connection.go`:
 UDP destination-NAT restore uses the destination the application sent to most recently
@@ -57,3 +57,11 @@ and then by its real IP from the same socket received replies from the fake-ip a
 Used by the Android core (`native/go.mod` replace) and by `scripts/build-mihomo.ps1` for Windows.
 Windows bundling verifies a SHA-256 manifest of the sources, build scripts and executable;
 preserved file timestamps can no longer silently retain an outdated binary.
+
+Upstream fixes retained in this base:
+
+- `8010193` bounds DoH dial and TLS handshake time after the HTTP transport detaches from a DNS request.
+- `e4dd968` preserves compatible fake-IP pools' allocation position during config reload.
+- `69c1631` preserves data read alongside an HTTP CONNECT response.
+- `5b79f3c` updates TCP Fast Open for the current Go toolchain, and `de439c8` updates
+  `sing` to 0.5.9 so buffered data is consumed before reading from upstream.

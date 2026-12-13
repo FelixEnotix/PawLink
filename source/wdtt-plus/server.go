@@ -50,7 +50,7 @@ import (
 )
 
 const (
-	wdttServerVersion     = "21"
+	wdttServerVersion     = "22"
 	wgIfaceName           = "wdtt0"
 	wgServerAddr          = "10.66.66.1"
 	wgServerCIDR          = wgServerAddr + "/24"
@@ -1990,7 +1990,7 @@ func handleConn(ctx context.Context, clientConn net.Conn, wgEndpoint string, wgD
 				authorized = true
 				snapshot := *dev
 				connDevice = &snapshot
-				configResponse = transportCapabilities() + buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
+				configResponse = transportCapabilities() + "# WDTT_SERVER_VERSION=" + wdttServerVersion + "\n" + buildClientConfig(keys.serverPublic, dev.PrivKey, dev.IP, clientPort)
 			} else {
 				if entry != nil {
 					entry.DeviceID = previousDeviceID

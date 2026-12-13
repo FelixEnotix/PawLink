@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/big"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/metacubex/mihomo/common/utils"
 
@@ -198,6 +198,9 @@ func (c *Config) GetNormalizedScStreamUpServerSecs() (Range, error) {
 	if err != nil {
 		return Range{}, fmt.Errorf("invalid sc-stream-up-server-secs: %w", err)
 	}
+	if int64(r.Max) > int64((1<<63-1)/time.Second) {
+		return Range{}, errors.New("sc-stream-up-server-secs exceeds time.Duration")
+	}
 	return r, nil
 }
 
@@ -217,7 +220,7 @@ func (c *Config) GetNormalizedScMaxEachPostBytes() (Range, error) {
 	if err != nil {
 		return Range{}, fmt.Errorf("invalid sc-max-each-post-bytes: %w", err)
 	}
-	if r.Max == 0 {
+	if r.Min <= 0 {
 		return Range{}, fmt.Errorf("invalid sc-max-each-post-bytes: must be greater than zero")
 	}
 	return r, nil
@@ -230,6 +233,9 @@ func (c *Config) GetNormalizedScMinPostsIntervalMs() (Range, error) {
 	}
 	if r.Max == 0 {
 		return Range{}, fmt.Errorf("invalid sc-min-posts-interval-ms: must be greater than zero")
+	}
+	if int64(r.Max) > int64((1<<63-1)/time.Millisecond) {
+		return Range{}, errors.New("sc-min-posts-interval-ms exceeds time.Duration")
 	}
 	return r, nil
 }
@@ -321,7 +327,7 @@ func (r Range) Rand() int {
 	if r.Min == r.Max {
 		return r.Min
 	}
-	return r.Min + randv2.IntN(r.Max-r.Min+1)
+	return r.Min + int(randv2.Uint64N(uint64(r.Max)-uint64(r.Min)+1))
 }
 
 func ParseRange(s string, fallback string) (Range, error) {
@@ -394,6 +400,9 @@ func (c *ReuseConfig) ResolveEntryConfig() (Range, Range, Range, error) {
 	hMaxReusableSecs, err := ParseRange(c.HMaxReusableSecs, "0")
 	if err != nil {
 		return Range{}, Range{}, Range{}, fmt.Errorf("invalid h-max-reusable-secs: %w", err)
+	}
+	if int64(hMaxReusableSecs.Max) > int64((1<<63-1)/time.Second) {
+		return Range{}, Range{}, Range{}, errors.New("h-max-reusable-secs exceeds time.Duration")
 	}
 
 	return cMaxReuseTimes, hMaxRequestTimes, hMaxReusableSecs, nil
@@ -589,15 +598,33 @@ func (c *Config) FillPacketRequest(request *http.Request, sessionId string, seqS
 	return nil
 }
 
-func roomSize(tableSize int, min, max int) *big.Int {
-	base := big.NewInt(int64(tableSize))
-	sum := new(big.Int)
-	term := new(big.Int)
-	for k := min; k <= max; k++ {
-		term.Exp(base, big.NewInt(int64(k)), nil)
-		sum.Add(sum, term)
+func sufficientSessionSpace(tableSize, minLength, maxLength int) bool {
+	const needed uint64 = 2 << 30
+	if tableSize <= 0 || minLength <= 0 || maxLength < minLength {
+		return false
 	}
-	return sum
+	if tableSize == 1 {
+		return uint64(maxLength-minLength)+1 >= needed
+	}
+	base := min(uint64(tableSize), needed)
+	power := uint64(1)
+	for exponent := uint(minLength); exponent != 0; exponent >>= 1 {
+		if exponent&1 != 0 {
+			power = min(needed, power*base)
+		}
+		base = min(needed, base*base)
+	}
+	var total uint64
+	for length := minLength; ; length++ {
+		total += power
+		if total >= needed {
+			return true
+		}
+		if length == maxLength {
+			return false
+		}
+		power = min(needed, power*min(uint64(tableSize), needed))
+	}
 }
 
 var predefinedTable = map[string]string{
@@ -633,18 +660,19 @@ func (c *Config) GetGenerateSessionID() (func() string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid session-length: %w", err)
 		}
-		room := roomSize(len(sessionTable), sessionLength.Min, sessionLength.Max)
-		// 2.1B possiblities should be enough
-		if room.Cmp(big.NewInt(2<<30)) < 0 {
-			return nil, errors.New("session-table or session-length is too small")
-		}
 		if sessionLength.Min <= 0 {
 			return nil, errors.New("session-length must be greater than 0")
+		}
+		if sessionLength.Max > http.DefaultMaxHeaderBytes {
+			return nil, errors.New("session-length exceeds the HTTP metadata budget")
 		}
 		for i := 0; i < len(sessionTable); i++ {
 			if sessionTable[i] >= 0x80 {
 				return nil, errors.New("session-table must contain only ASCII characters")
 			}
+		}
+		if !sufficientSessionSpace(len(sessionTable), sessionLength.Min, sessionLength.Max) {
+			return nil, errors.New("session-table or session-length is too small")
 		}
 		return func() string {
 			length := sessionLength.Rand()

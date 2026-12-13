@@ -1021,5 +1021,13 @@ func requestWebViewCaptcha(ctx context.Context, streamID int, captchaErr *VkCapt
 // ─── GetCreds returns TURN credentials for a given stream ───
 
 func GetCreds(ctx context.Context, link string, streamID int) (string, string, []string, error) {
+	if activeTeams != nil {
+		group := streamID / 100
+		creds, err := activeTeams.fetch(ctx, group)
+		if err != nil {
+			reportTeamsFailure(err, group)
+		}
+		return creds.Username, creds.Password, creds.ServerAddrs, err
+	}
 	return getVkCredsCached(ctx, link, streamID)
 }

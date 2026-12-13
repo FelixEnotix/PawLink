@@ -1,6 +1,6 @@
 # mihomo v1.19.30 (PawLink patch)
 
-Based on `github.com/metacubex/mihomo@v1.19.30` with eight PawLink changes and targeted upstream fixes.
+Based on `github.com/metacubex/mihomo@v1.19.30` with sixteen PawLink changes and targeted upstream fixes.
 
 1. `tunnel/connection.go`:
 UDP destination-NAT restore uses the destination the application sent to most recently
@@ -53,6 +53,46 @@ and then by its real IP from the same socket received replies from the fake-ip a
    selected the browser's PROXY rule instead. Recovered names are normalized to lowercase for DNS
    matching without replacing the actual TLS/QUIC peer IP. Regression:
    `TestTCPDomainRecoveryAfterFailures` (valid TLS after eight failures, including uppercase SNI).
+
+9. `adapter/adapter.go`: URLTest consumes its pre-opened connection only once. If a valid HTTP
+   response closes keep-alive, the next request dials through the same proxy again. Previously
+   it received the closed socket and falsely marked a working endpoint as cold-only. Regression:
+   `adapter/urltest_pawlink_test.go` checks persistent and closing HTTP servers.
+
+10. `hub/route/proxies.go`: controller delay tests inherit the HTTP request context. Cancelling a
+    losing readiness check stops its network work instead of leaving it running until the timeout.
+    Regression: `hub/route/proxies_pawlink_test.go`.
+
+11. `component/ca/fingerprint.go`: comma-separated SHA-256 certificate pins accept any configured
+    pin, retaining the existing leaf and CA verification rules. Xray's `pinnedPeerCertSha256`
+    arrays are converted to this representation on Windows and Android. Invalid pins still fail
+    configuration validation. Regression: `TestFingerprintVerifierAcceptsAnyConfiguredPin`.
+
+12. `transport/xhttp/conn.go`, `reuse.go`, `client.go`: synchronize deadline updates and close;
+    ignore superseded timer callbacks and close resources once. Closed reuse managers cannot create
+    new transports. Packet upload rejects writes after cancellation. Regressions reproduced data
+    races, a nil timer reset panic, duplicate resource release and accepted data after close.
+
+13. `transport/xhttp/config.go`, `reuse.go`, `xpadding.go`: inclusive ranges support the native
+    integer maximum without overflowing; reuse counters use 64-bit atomics; duration multipliers
+    are validated before conversion. Session entropy calculation saturates at the required threshold
+    instead of computing huge arbitrary-precision powers. Session IDs and padding are bounded by
+    the HTTP metadata budget (1 MiB); packet size ranges must be strictly positive. Explicit zero
+    padding uses the protocol defaults, matching upstream issue #3068. Normal session entropy and
+    valid configuration values retain their meaning.
+
+14. `adapter/inbound/util.go`: widen the SOCKS domain length before adding offsets, following
+    upstream PR #3359. Encoded domains of length 253 formerly used the wrong port; lengths 254 and
+    255 panicked. Regression and fuzzing cover every encoded domain length and arbitrary ports.
+
+15. `transport/vmess/websocket.go`: serialize early-data writes, including `WriteBuffer`, so
+    concurrent initial writes cannot start multiple HTTP upgrades on the same socket. The local
+    reproducer started eight upgrade attempts before the fix and exactly one afterward.
+
+16. `go.mod`, `go.sum`: update `gobwas/ws` to 1.5.0, `andybalholm/brotli` to 1.2.7 and
+    `klauspost/compress` to 1.20.2 for GO-2026-6940, GO-2026-6888 and GO-2026-6865.
+    Android native and the Windows/Android WDTT modules carry matching applicable versions.
+    No wholesale upstream core upgrade is included.
 
 Used by the Android core (`native/go.mod` replace) and by `scripts/build-mihomo.ps1` for Windows.
 Windows bundling verifies a SHA-256 manifest of the sources, build scripts and executable;

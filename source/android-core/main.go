@@ -145,6 +145,10 @@ func PawProbe(payload *C.char) (result C.int) {
 		samples = len(ping.URLTestTargets)
 	}
 	fast, _ := mapping["_pawlink_probe_fast"].(bool)
+	if readiness, _ := mapping["_pawlink_probe_ready"].(bool); readiness {
+		adapter.UnifiedDelay.Store(true)
+		return C.int(ping.MeasureQuick(context.Background(), proxy, ping.ProbeTimeout))
+	}
 	if quick, _ := mapping["_pawlink_probe_quick"].(bool); quick {
 		adapter.UnifiedDelay.Store(true)
 		return C.int(ping.MeasureQuick(context.Background(), proxy, 2200*time.Millisecond))

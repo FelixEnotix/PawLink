@@ -11,6 +11,21 @@ import (
 	"wdtt.local/pathprobe"
 )
 
+var minimumServerVersion int
+
+func compatibleServerConfig(config string, minimum int) bool {
+	if minimum <= 0 {
+		return true
+	}
+	for _, line := range strings.Split(config, "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "# WDTT_SERVER_VERSION="); ok {
+			version, err := strconv.Atoi(value)
+			return err == nil && version >= minimum
+		}
+	}
+	return false
+}
+
 type workerPolicyLimitError struct {
 	maxWorkers int
 }

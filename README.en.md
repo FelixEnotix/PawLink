@@ -28,17 +28,21 @@
 
 ## Quick start
 
-1. Download and install PawLink.
-2. Add a subscription link or access key from your VPN provider. Open Import on Windows or tap “+” in Subscriptions on Android. On your phone, you can also scan a QR code or share a link to PawLink.
-3. Choose a server and press the connect button.
+PawLink is free. Have a subscription link or an access key from your provider ready. You can also use your own server.
 
-PawLink is free. You can use a subscription or access key from your VPN provider, or connect to your own server.
+| Device | How to add a connection |
+| --- | --- |
+| Windows | Open **Add connection** and paste your link or key. |
+| Android | Open **Servers** and tap **Add connection** or **+**. You can also scan a QR code or share a link to PawLink. |
+| Android TV | Install the Android APK and [transfer servers from your phone](#android-tv). |
+
+On the home screen, choose a server and press the power button.
 
 ## Features
 
 - **Automatic server selection and reconnection.** PawLink checks server availability and can switch to another server if the current one fails.
 - **Split tunneling.** Choose which websites and apps use the VPN and which connect directly. Save your rules in separate profiles.
-- **VPN over a call.** A WDTT-Plus mode for restricted networks. Import a connection link or set up your own VPS. Availability depends on the network.
+- **VPN over a call.** VK Teams guest transport based on WDTT-Plus. Import a connection link or install WDTT on your own VPS. Availability depends on the network.
 - **Ad blocking.** Turn it on in settings.
 
 ## Android TV
@@ -82,7 +86,7 @@ Open Rules and select an app routing mode. Some Android apps can detect an activ
 <details>
 <summary><strong>What do I need to host my own VPN over a call?</strong></summary>
 
-A VPS running Ubuntu 22.04 or 24.04, with at least one CPU core, 512 MB of RAM, and SSH access. PawLink can install the components and generate connection links.
+A VPS running Ubuntu 22.04 or 24.04, with at least one CPU core, 512 MB of RAM, and SSH access. PawLink installs WDTT. If the server is already saved, use the reinstall action in its warning to replace the old service. Then select Create connection and enter a name. PawLink requests VK Teams guest access automatically.
 
 </details>
 

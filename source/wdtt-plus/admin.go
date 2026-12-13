@@ -86,6 +86,7 @@ type adminLiveSnapshot struct {
 }
 
 type adminServerInfo struct {
+	PawLinkVKTeams         bool               `json:"pawlink_vk_teams"`
 	WDTTPlusVersion        string             `json:"wdtt_plus_version"`
 	BinarySHA256           string             `json:"binary_sha256,omitempty"`
 	WGBackend              string             `json:"wg_backend,omitempty"`
@@ -1006,6 +1007,7 @@ func buildAdminServerInfo(configDir string, loaded *Database) *adminServerInfo {
 	maxWorkersPerAccess, maxClientMbps := configuredAccessRuntimeLimits()
 	udpWriteStats := currentOpportunisticUDPWriteStats()
 	return &adminServerInfo{
+		PawLinkVKTeams:         true,
 		WDTTPlusVersion:        wdttServerVersion,
 		BinarySHA256:           runningBinarySHA256(),
 		WGBackend:              activeWGBackend.Load(),

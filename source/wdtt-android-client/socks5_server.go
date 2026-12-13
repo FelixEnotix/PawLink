@@ -332,6 +332,9 @@ func (server *socks5Server) serveConnect(ctx context.Context, client net.Conn, r
 	if err := writeSocksReply(client, socksReplyOK, upstream.LocalAddr()); err != nil {
 		return err
 	}
+	if countsProxyAppTraffic(request.host, request.port) {
+		client = proxyAppTrafficConn{client}
+	}
 	return relayProxyTCP(client, upstream, reader, proxyHalfCloseIdle)
 }
 

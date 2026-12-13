@@ -1,6 +1,7 @@
 package xhttp
 
 import (
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,10 +14,10 @@ import (
 type reuseEntry struct {
 	transport http.RoundTripper
 
-	openUsage     atomic.Int32
-	leftRequests  atomic.Int32
-	reuseCount    atomic.Int32
-	maxReuseTimes int32
+	openUsage     atomic.Int64
+	leftRequests  atomic.Int64
+	reuseCount    atomic.Int64
+	maxReuseTimes int64
 	unreusableAt  time.Time
 
 	closed atomic.Bool
@@ -61,6 +62,7 @@ type ReuseManager struct {
 	maker            TransportMaker
 	mu               sync.Mutex
 	entries          []*reuseEntry
+	closed           bool
 }
 
 func NewReuseManager(cfg *ReuseConfig, makeTransport TransportMaker) (*ReuseManager, error) {
@@ -92,6 +94,7 @@ func (m *ReuseManager) Close() error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.closed = true
 
 	for _, entry := range m.entries {
 		entry.close()
@@ -151,7 +154,7 @@ func (m *ReuseManager) pickLocked() *reuseEntry {
 		if entry.maxReuseTimes > 0 && entry.reuseCount.Load() >= entry.maxReuseTimes {
 			continue
 		}
-		if m.maxConcurrency > 0 && int(entry.openUsage.Load()) >= m.maxConcurrency {
+		if m.maxConcurrency > 0 && entry.openUsage.Load() >= int64(m.maxConcurrency) {
 			continue
 		}
 		if best == nil || entry.openUsage.Load() < best.openUsage.Load() {
@@ -175,7 +178,7 @@ func (m *ReuseManager) newEntryLocked(transport http.RoundTripper, now time.Time
 	entry := &reuseEntry{transport: transport}
 
 	if m.hMaxRequestTimes.Max > 0 {
-		entry.leftRequests.Store(int32(m.hMaxRequestTimes.Rand()))
+		entry.leftRequests.Store(int64(m.hMaxRequestTimes.Rand()))
 	} else {
 		entry.leftRequests.Store(1<<30 - 1)
 	}
@@ -183,7 +186,7 @@ func (m *ReuseManager) newEntryLocked(transport http.RoundTripper, now time.Time
 		entry.unreusableAt = now.Add(time.Duration(m.hMaxReusableSecs.Rand()) * time.Second)
 	}
 	if m.cMaxReuseTimes.Max > 0 {
-		entry.maxReuseTimes = int32(m.cMaxReuseTimes.Rand())
+		entry.maxReuseTimes = int64(m.cMaxReuseTimes.Rand())
 	}
 
 	m.entries = append(m.entries, entry)
@@ -195,6 +198,9 @@ func (m *ReuseManager) GetTransport() http.RoundTripper {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return closedReuseTransport{}
+	}
 
 	m.cleanupLocked(now)
 
@@ -220,3 +226,10 @@ func (m *ReuseManager) GetTransport() http.RoundTripper {
 
 	return &ReuseTransport{entry: entry}
 }
+
+type closedReuseTransport struct{}
+
+func (closedReuseTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, net.ErrClosed
+}
+func (closedReuseTransport) Close() error { return nil }

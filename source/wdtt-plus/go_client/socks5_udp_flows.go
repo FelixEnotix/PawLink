@@ -18,9 +18,10 @@ const (
 )
 
 type socksUDPFlow struct {
-	connection net.Conn
-	target     *net.UDPAddr
-	lastUsed   time.Time
+	connection   net.Conn
+	target       *net.UDPAddr
+	lastUsed     time.Time
+	countTraffic bool
 }
 
 func pruneSocksUDPFlows(flows map[string]*socksUDPFlow, now time.Time) {
@@ -119,7 +120,8 @@ func (a *socksUDPFlows) open(key string, target socksRequest, payload []byte, pe
 	if address, err := a.server.resolveIPv4(ctx, target.host, target.port); err == nil {
 		if remote, err := netip.ParseAddrPort(address); err == nil {
 			if connection, err := a.server.dialer.DialContext(ctx, "udp4", address); err == nil {
-				flow = &socksUDPFlow{connection: connection, target: net.UDPAddrFromAddrPort(remote), lastUsed: time.Now()}
+				flow = &socksUDPFlow{connection: connection, target: net.UDPAddrFromAddrPort(remote), lastUsed: time.Now(),
+					countTraffic: countsProxyAppTraffic(target.host, target.port)}
 			}
 		}
 	}
@@ -175,7 +177,9 @@ func (a *socksUDPFlows) readReplies(key string, flow *socksUDPFlow) {
 			flow.lastUsed = time.Now()
 			a.lastReply = flow.lastUsed
 			a.mu.Unlock()
-			_, _ = a.relay.WriteToUDP(packet, a.client)
+			if _, err := a.relay.WriteToUDP(packet, a.client); err == nil && flow.countTraffic && size > 0 {
+				proxyAppBytes.Add(uint64(size))
+			}
 		}
 	}
 }

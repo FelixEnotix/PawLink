@@ -888,6 +888,9 @@ func RunSession(
 		if conf == "" {
 			return false, fmt.Errorf("сервер ещё не выдал конфигурацию")
 		}
+		if !compatibleServerConfig(conf, minimumServerVersion) {
+			return false, errors.New("FATAL_TRANSPORT: WDTT_SERVER_UPDATE_REQUIRED")
+		}
 		transportMode = d.resolveTransport(conf)
 		if autoLease != nil {
 			autoLease.setStage("protocol")
@@ -1151,6 +1154,11 @@ func RunSession(
 		for {
 			pkt := getPktBuf(2048)
 			_ = dtlsConn.SetReadDeadline(time.Now().Add(sessionReadTimeout))
+			// Cancellation may have already expired the deadline before it was reset.
+			if sessCtx.Err() != nil {
+				putPktBuf(pkt)
+				return
+			}
 			n, readErr := dtlsConn.Read(pkt)
 			if readErr != nil {
 				putPktBuf(pkt)

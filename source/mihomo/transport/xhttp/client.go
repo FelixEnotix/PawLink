@@ -61,6 +61,9 @@ func (c *PacketUpWriter) Write(b []byte) (int, error) {
 	if err := c.flushErr; err != nil {
 		return 0, err
 	}
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
 
 	data := bytes.NewBuffer(b)
 	for data.Len() > 0 {

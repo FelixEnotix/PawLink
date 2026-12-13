@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/atomic"
@@ -242,9 +243,17 @@ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.In
 		return
 	}
 
+	var firstDial sync.Once
 	transport := &http.Transport{
-		DialContext: func(context.Context, string, string) (net.Conn, error) {
-			return instance, nil
+		DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+			initial := false
+			firstDial.Do(func() { initial = true })
+			if initial {
+				return instance, nil
+			}
+			// A valid response can close keep-alive. The next request needs a new
+			// connection through the same proxy, never the already closed socket.
+			return p.DialContext(dialCtx, &addr)
 		},
 		// from http.DefaultTransport
 		MaxIdleConns:          100,

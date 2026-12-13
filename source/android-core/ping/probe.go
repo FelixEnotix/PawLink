@@ -126,14 +126,21 @@ func measureTargets(ctx context.Context, tester URLTester, wireGuardFallback boo
 			}(target)
 		}
 		for range rest {
-			if a := <-answers; a.ok {
+			select {
+			case a := <-answers:
+				if !a.ok {
+					continue
+				}
 				if a.cold {
 					colds = append(colds, a.delay)
-				} else {
-					delays = append(delays, a.delay)
+					continue
 				}
-				break
+				delays = append(delays, a.delay)
+			case <-ctx.Done():
+				stop()
+				return -1
 			}
+			break
 		}
 		stop()
 	}

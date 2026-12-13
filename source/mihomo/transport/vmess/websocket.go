@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metacubex/mihomo/common/buf"
@@ -40,6 +41,7 @@ type websocketConn struct {
 }
 
 type websocketWithEarlyDataConn struct {
+	writeMu  sync.Mutex
 	conn     N.ExtendedConn
 	underlay net.Conn
 	dialed   chan struct{}
@@ -203,6 +205,8 @@ func (wsedc *websocketWithEarlyDataConn) dial(earlyData []byte) error {
 }
 
 func (wsedc *websocketWithEarlyDataConn) Write(b []byte) (int, error) {
+	wsedc.writeMu.Lock()
+	defer wsedc.writeMu.Unlock()
 	select {
 	case <-wsedc.ctx.Done():
 		return 0, io.ErrClosedPipe
@@ -217,6 +221,8 @@ func (wsedc *websocketWithEarlyDataConn) Write(b []byte) (int, error) {
 }
 
 func (wsedc *websocketWithEarlyDataConn) WriteBuffer(buffer *buf.Buffer) error {
+	wsedc.writeMu.Lock()
+	defer wsedc.writeMu.Unlock()
 	select {
 	case <-wsedc.ctx.Done():
 		return io.ErrClosedPipe

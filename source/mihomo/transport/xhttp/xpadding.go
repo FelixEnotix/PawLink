@@ -2,6 +2,7 @@ package xhttp
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -181,6 +182,12 @@ func (c *Config) GetNormalizedXPaddingBytes() (Range, error) {
 	r, err := ParseRange(c.XPaddingBytes, "100-1000")
 	if err != nil {
 		return Range{}, fmt.Errorf("invalid x-padding-bytes: %w", err)
+	}
+	if r.Max == 0 {
+		r = Range{Min: 100, Max: 1000}
+	}
+	if r.Max > http.DefaultMaxHeaderBytes {
+		return Range{}, errors.New("x-padding-bytes exceeds the HTTP metadata budget")
 	}
 	return r, nil
 }

@@ -486,14 +486,20 @@ func WorkerGroup(
 
 	credStreamID := groupID * 100
 	fetchCredentials := func(candidateHash string) credentialFetchResult {
-		if tp.Auto != nil {
-			if err := tp.Auto.waitAvailable(ctx); err != nil {
-				return credentialFetchResult{err: err}
+		fetch := func() credentialFetchResult {
+			if tp.Auto != nil {
+				if err := tp.Auto.waitAvailable(ctx); err != nil {
+					return credentialFetchResult{err: err}
+				}
 			}
+			return credentialRequests.fetch(ctx, func() (string, string, []string, error) {
+				return GetCreds(ctx, candidateHash, credStreamID)
+			})
 		}
-		return credentialRequests.fetch(ctx, func() (string, string, []string, error) {
-			return GetCreds(ctx, candidateHash, credStreamID)
-		})
+		if activeTeams != nil {
+			return retryTeamsCredentials(ctx, fetch, waitTeamsRetry)
+		}
+		return fetch()
 	}
 	credentials := fetchCredentials(hash)
 	user, pass, turnURLs, err := credentials.user, credentials.pass, credentials.turnURLs, credentials.err
@@ -603,7 +609,15 @@ func WorkerGroup(
 					len(hashCandidates),
 				)
 			}
-			getStreamCache(credStreamID).invalidate(credStreamID)
+			if activeTeams != nil {
+				failed, _ := credsState.snapshot()
+				if err := activeTeams.rejectCredentials(ctx, groupID, failed.User, failed.Pass); err != nil {
+					reportTeamsFailure(err, groupID)
+					return credentialRefreshNone
+				}
+			} else {
+				getStreamCache(credStreamID).invalidate(credStreamID)
+			}
 			credentials := fetchCredentials(candidateHash)
 			u, p, urls, refreshErr = credentials.user, credentials.pass, credentials.turnURLs, credentials.err
 			if refreshErr == nil {
@@ -735,6 +749,10 @@ func WorkerGroup(
 					turnAllocAttrMissing := strings.Contains(errStrLower, "turn allocate") &&
 						strings.Contains(errStrLower, "attribute not found")
 					turnCredRefreshNeeded := turnAllocAttrMissing || isCredentialTURNError(sessErr)
+					if activeTeams != nil {
+						turnAllocAttrMissing = false
+						turnCredRefreshNeeded = teamsTURNRequiresRenewal(sessErr)
+					}
 					turnCapacityLimited := isTURNCapacityError(sessErr)
 
 					if strings.Contains(errStrLower, "rate limit") ||
@@ -820,6 +838,10 @@ func WorkerGroup(
 }
 
 func isTerminalGroupCredentialError(err error) bool {
+	var guestFailure *teamsFailure
+	if errors.As(err, &guestFailure) {
+		return !teamsCanRetry(err)
+	}
 	if err == nil {
 		return false
 	}

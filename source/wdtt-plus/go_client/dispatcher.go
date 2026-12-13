@@ -523,27 +523,42 @@ func (d *Dispatcher) dispatchPacket(pkt []byte) {
 
 func (d *Dispatcher) writeLoop() {
 	defer d.wg.Done()
-
+	var queue downlinkQueue
+	defer queue.flush(putPktBuf)
+	timer := time.NewTimer(time.Hour)
+	defer timer.Stop()
+	timer.Stop()
+	var timeout <-chan time.Time
+	var armed time.Time
+	deliver := func(pkt []byte) {
+		defer putPktBuf(pkt)
+		addr := d.clientAddr.Load()
+		if addr == nil || d.ctx.Err() != nil {
+			return
+		}
+		if _, err := d.localConn.WriteTo(pkt, *addr); err == nil {
+			d.stats.TotalBytesDown.Add(int64(len(pkt)))
+		}
+	}
 	for {
 		select {
 		case <-d.ctx.Done():
 			return
+		case <-timeout:
+			queue.flush(deliver)
 		case pkt := <-d.ReturnCh:
 			d.downlinkOrder.observe(pkt)
-			addrPtr := d.clientAddr.Load()
-			if addrPtr == nil {
-				putPktBuf(pkt)
-				continue
+			queue.push(pkt, time.Now(), deliver)
+		}
+		if queue.deadline != armed {
+			armed = queue.deadline
+			if armed.IsZero() {
+				timer.Stop()
+				timeout = nil
+			} else {
+				timer.Reset(time.Until(armed))
+				timeout = timer.C
 			}
-			addr := *addrPtr
-			if _, err := d.localConn.WriteTo(pkt, addr); err != nil {
-				if d.ctx.Err() != nil {
-					putPktBuf(pkt)
-					return
-				}
-			}
-			d.stats.TotalBytesDown.Add(int64(len(pkt)))
-			putPktBuf(pkt)
 		}
 	}
 }
